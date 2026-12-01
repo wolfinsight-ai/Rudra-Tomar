@@ -232,4 +232,151 @@ def gather_all_candidates() -> list[dict]:
     # 5. PHARMA & BIOTECH (India + UAE)
     # ==========================================================
     candidates += scrape_portal(
-        url
+        url="https://cdsco.gov.in/opencms/opencms/en/Notifications/Public-Notices/",
+        base_url="https://cdsco.gov.in",
+        authority="CDSCO",
+        country="India",
+        domain="pharma_biotech",
+        default_sector="Drug & GMP Notifications",
+        state="All India",
+        keywords=("drug", "pharma", "schedule m", "gmp", "clinical", "medical device", "biotech", "notice", "circular"),
+    )
+    candidates += scrape_portal(
+        url="https://mohap.gov.ae/en/media-center/news",
+        base_url="https://mohap.gov.ae",
+        authority="MoHAP / EDE",
+        country="UAE",
+        domain="pharma_biotech",
+        default_sector="Pharma & Healthcare Compliance",
+        state="Federal (All Emirates)",
+        keywords=("drug", "pharma", "medical", "healthcare", "clinical", "biotech", "registration", "regulation"),
+    )
+
+    # ==========================================================
+    # 6. AI & TECHNOLOGY (India + UAE)
+    # ==========================================================
+    candidates += scrape_portal(
+        url="https://www.meity.gov.in/",
+        base_url="https://www.meity.gov.in",
+        authority="MeitY",
+        country="India",
+        domain="ai_technology",
+        default_sector="AI & Data Protection",
+        state="All India",
+        keywords=("ai", "artificial intelligence", "dpdp", "data", "cyber", "cert-in", "it rules", "advisory", "digital"),
+    )
+    candidates += scrape_portal(
+        url="https://www.digitaldubai.ae/newsroom",
+        base_url="https://www.digitaldubai.ae",
+        authority="Digital Dubai",
+        country="UAE",
+        domain="ai_technology",
+        default_sector="AI & Data Governance",
+        state="Dubai",
+        keywords=("ai", "artificial intelligence", "data", "cyber", "digital", "governance", "seal", "policy", "standard"),
+    )
+
+    return candidates
+
+
+def summarize_policy(item: dict) -> tuple[str, str]:
+    sector_audience = {
+        "sustainability_esg": "sustainability teams, PIBOs, waste operators, and ESG compliance leaders",
+        "renewable_energy": "solar/wind developers, IPPs, EPC contractors, and corporate clean-energy buyers",
+        "manufacturing_chemicals": "industrial manufacturers, chemical importers, plant EHS heads, and quality managers",
+        "finance_fintech": "banks, NBFCs, payment aggregators, FinTech founders, and risk/AML compliance officers",
+        "pharma_biotech": "pharmaceutical manufacturers, QA/RA heads, biotech firms, and medical device importers",
+        "ai_technology": "AI product teams, SaaS companies, DPOs, and enterprise technology leaders",
+    }.get(item["domain"], "enterprise compliance and operations leaders")
+
+    prompt = f"""
+You are a senior B2B regulatory intelligence analyst covering {item['country']}.
+Analyze this regulatory update:
+- Country: {item['country']}
+- Sector Domain: {item['domain']}
+- Authority: {item['authority']}
+- Title: {item['title']}
+- Official URL: {item['source_url']}
+
+Return ONLY valid JSON with two keys:
+1. "summary": 2 crisp, plain-English sentences explaining what this notification, circular, or policy introduces.
+2. "market_impact": 2 crisp sentences explaining the concrete operational, compliance, or commercial impact for {sector_audience} in {item['country']}.
+"""
+    try:
+        response = ai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        raw = (response.text or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
+        parsed = json.loads(raw)
+        summary = clean_text(parsed.get("summary", "")) or item["title"]
+        market_impact = (
+            clean_text(parsed.get("market_impact", ""))
+            or f"Review official {item['authority']} guidance to assess applicability and compliance timelines."
+        )
+        return summary, market_impact
+    except Exception as exc:
+        print(f"[Gemini Fallback] {item['title'][:50]} -> {exc}")
+        return (
+            f"Official update issued by {item['authority']} ({item['country']}) regarding {item['title']}.",
+            f"Organizations operating in {item['country']} should review this notice for compliance obligations and deadlines.",
+        )
+
+
+def run():
+    existing_titles = fetch_existing_titles()
+    candidates = gather_all_candidates()
+    india_inserted = 0
+    uae_inserted = 0
+    errors = []
+
+    for item in candidates:
+        key = clean_text(item["title"]).lower()
+        if key in existing_titles:
+            continue
+
+        try:
+            summary, market_impact = summarize_policy(item)
+            row = {
+                **item,
+                "summary": summary,
+                "market_impact": market_impact,
+            }
+            supabase.table("policies").insert(row).execute()
+            existing_titles.add(key)
+
+            if item["country"] == "UAE":
+                uae_inserted += 1
+            else:
+                india_inserted += 1
+
+            print(f"[INSERTED] {item['country']} | {item['domain']} | {item['title']}")
+            time.sleep(0.5)  # Gentle rate-limit buffer for Gemini free tier
+        except Exception as exc:
+            err_msg = f"{item['authority']}: {exc}"
+            errors.append(err_msg)
+            print(f"[INSERT ERROR] {err_msg}")
+
+    # Record daily heartbeat in sync_logs so Supabase stays active & auditable
+    try:
+        supabase.table("sync_logs").insert({
+            "status": "partial" if errors else "success",
+            "india_inserted": india_inserted,
+            "uae_inserted": uae_inserted,
+            "notes": (
+                f"Checked {len(candidates)} items across 6 sectors (India & UAE). "
+                + (f"Errors: {len(errors)}" if errors else "All clean.")
+            ),
+        }).execute()
+    except Exception as exc:
+        print(f"[Sync Log Warning] {exc}")
+
+    print(
+        f"Sync finished | Candidates checked: {len(candidates)} | "
+        f"India inserted: {india_inserted} | UAE inserted: {uae_inserted}"
+    )
+
+
+if __name__ == "__main__":
+    run()
